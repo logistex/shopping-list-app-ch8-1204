@@ -105,7 +105,7 @@
         const checkbox = document.createElement('input');
         checkbox.type = 'checkbox';
         checkbox.checked = item.done;
-        checkbox.addEventListener('change', () => toggleItem(item.id));
+        checkbox.addEventListener('change', () => setItemDone(item.id, checkbox.checked));
 
         const text = document.createElement('span');
         text.className = 'text';
@@ -129,25 +129,37 @@
       summary.textContent = items.length ? `전체 ${items.length}개 · 완료 ${doneCount}개` : '';
     }
 
+    // 다른 탭이 저장한 내용을 덮어쓰지 않도록, 바꾸기 직전에 저장소에서 최신 목록을 다시 읽음
     function addItem(text) {
+      items = loadItems();
       items.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7), text, done: false });
       saveItems();
       render();
     }
 
-    function toggleItem(id) {
+    // 뒤집지 않고 체크박스 상태(done)를 그대로 저장해, 다른 탭과 상태가 엇갈려도 사용자가 고른 값이 남음
+    function setItemDone(id, done) {
+      items = loadItems();
       const item = items.find(i => i.id === id);
-      if (!item) return;
-      item.done = !item.done;
-      saveItems();
+      if (item) {
+        item.done = done;
+        saveItems();
+      }
       render();
     }
 
     function deleteItem(id) {
-      items = items.filter(i => i.id !== id);
+      items = loadItems().filter(i => i.id !== id);
       saveItems();
       render();
     }
+
+    // 다른 탭에서 목록을 바꾸면 이 탭의 화면도 바로 맞춤
+    window.addEventListener('storage', (e) => {
+      if (e.key !== STORAGE_KEY && e.key !== null) return; // null: 저장소 전체를 지운 경우
+      items = loadItems();
+      render();
+    });
 
     form.addEventListener('submit', (e) => {
       e.preventDefault();
