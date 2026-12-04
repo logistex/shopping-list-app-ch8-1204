@@ -55,6 +55,8 @@
     .delete-btn:hover { background: #fdecec; }
     .summary { margin-top: 12px; font-size: 0.9rem; color: #666; }
     .empty { color: #999; text-align: center; padding: 16px 0; }
+    .status { margin: 0 0 12px; font-size: 0.9rem; color: #666; }
+    .status.error { color: #c62828; }
   </style>
 </head>
 <body>
@@ -66,33 +68,58 @@
       <button class="add-btn" type="submit">추가</button>
     </form>
 
+    <p id="status" class="status" role="status">불러오는 중…</p>
     <ul id="item-list"></ul>
-    <p id="empty" class="empty">목록이 비어 있습니다.</p>
+    <p id="empty" class="empty" hidden>목록이 비어 있습니다.</p>
     <p id="summary" class="summary"></p>
   </main>
 
+  <!-- supabase-js: Context7로 확인한 공식 README의 UMD 방식(전역 변수 supabase), 버전 고정 -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js"></script>
   <script>
-    const STORAGE_KEY = 'shopping-list-items';
+    // Supabase 프로젝트 주소와 공개(publishable) 키: 브라우저에 보여도 되는 값이며,
+    // 접근 제한은 DB의 RLS 정책이 맡음(지금은 누구나 허용, 8.5절에서 바꿈)
+    const SUPABASE_URL = 'https://zuoakwmgrzaelsuvveao.supabase.co';
+    const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_RQkvbIdAeflhzFBKOO4huw_sYvobCTk';
+    const TABLE = 'shop_items';
+    const COLUMNS = 'id, text, done, created_at';
+    const MAX_TEXT_LENGTH = 200;
+
+    const db = supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 
     const form = document.getElementById('add-form');
     const input = document.getElementById('item-input');
+    const addButton = form.querySelector('.add-btn');
     const list = document.getElementById('item-list');
     const emptyMsg = document.getElementById('empty');
     const summary = document.getElementById('summary');
+    const statusMsg = document.getElementById('status');
 
-    let items = loadItems();
+    // items: { id, text, done, created_at }[] (created_at 오름차순). 화면에 보이는 목록의 사본
+    let items = [];
 
-    function loadItems() {
-      try {
-        const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
-        return Array.isArray(saved) ? saved : [];
-      } catch {
-        return [];
-      }
+    function showStatus(message, isError = false) {
+      statusMsg.textContent = message;
+      statusMsg.classList.toggle('error', isError);
+      statusMsg.hidden = !message;
     }
 
-    function saveItems() {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
+    // DB에서 받은 행이 앱이 기대하는 형식인지 확인
+    function isValidItem(row) {
+      return row && typeof row.id === 'string' && typeof row.text === 'string' && typeof row.done === 'boolean';
+    }
+
+    // 같은 id가 있으면 바꾸고 없으면 더함(실시간 알림과 내 요청 결과가 겹쳐도 한 번만 보이게)
+    function upsertLocal(row) {
+      if (!isValidItem(row)) return;
+      const index = items.findIndex(i => i.id === row.id);
+      if (index >= 0) items[index] = row;
+      else items.push(row);
+      items.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+    }
+
+    function removeLocal(id) {
+      items = items.filter(i => i.id !== id);
     }
 
     function render() {
@@ -129,48 +156,83 @@
       summary.textContent = items.length ? `전체 ${items.length}개 · 완료 ${doneCount}개` : '';
     }
 
-    // 다른 탭이 저장한 내용을 덮어쓰지 않도록, 바꾸기 직전에 저장소에서 최신 목록을 다시 읽음
-    function addItem(text) {
-      items = loadItems();
-      items.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7), text, done: false });
-      saveItems();
-      render();
-    }
-
-    // 뒤집지 않고 체크박스 상태(done)를 그대로 저장해, 다른 탭과 상태가 엇갈려도 사용자가 고른 값이 남음
-    function setItemDone(id, done) {
-      items = loadItems();
-      const item = items.find(i => i.id === id);
-      if (item) {
-        item.done = done;
-        saveItems();
+    // 조회: 표 전체를 만든 순서대로 읽음
+    async function loadItems() {
+      const { data, error } = await db.from(TABLE).select(COLUMNS).order('created_at', { ascending: true });
+      if (error) {
+        showStatus('목록을 불러오지 못했습니다: ' + error.message, true);
+        return;
       }
+      items = (data || []).filter(isValidItem);
+      showStatus('');
       render();
     }
 
-    function deleteItem(id) {
-      items = loadItems().filter(i => i.id !== id);
-      saveItems();
+    // 추가: 넣은 행을 돌려받아(.select().single()) 화면에 바로 반영
+    async function addItem(text) {
+      addButton.disabled = true;
+      const { data, error } = await db.from(TABLE).insert({ text }).select(COLUMNS).single();
+      addButton.disabled = false;
+      if (error) {
+        showStatus('추가하지 못했습니다: ' + error.message, true);
+        return false;
+      }
+      showStatus('');
+      upsertLocal(data);
+      render();
+      return true;
+    }
+
+    // 수정: 뒤집지 않고 체크박스 상태(done)를 그대로 저장해, 다른 창과 엇갈려도 고른 값이 남음
+    async function setItemDone(id, done) {
+      const { data, error } = await db.from(TABLE).update({ done }).eq('id', id).select(COLUMNS);
+      if (error) {
+        showStatus('체크를 저장하지 못했습니다: ' + error.message, true);
+        await loadItems();
+        return;
+      }
+      showStatus('');
+      if (data && data.length) upsertLocal(data[0]);
+      else removeLocal(id); // 그 사이 다른 창에서 지운 항목
       render();
     }
 
-    // 다른 탭에서 목록을 바꾸면 이 탭의 화면도 바로 맞춤
-    window.addEventListener('storage', (e) => {
-      if (e.key !== STORAGE_KEY && e.key !== null) return; // null: 저장소 전체를 지운 경우
-      items = loadItems();
+    // 삭제
+    async function deleteItem(id) {
+      const { error } = await db.from(TABLE).delete().eq('id', id);
+      if (error) {
+        showStatus('삭제하지 못했습니다: ' + error.message, true);
+        return;
+      }
+      showStatus('');
+      removeLocal(id);
       render();
-    });
+    }
 
-    form.addEventListener('submit', (e) => {
+    form.addEventListener('submit', async (e) => {
       e.preventDefault();
-      const text = input.value.trim();
+      const text = input.value.trim().slice(0, MAX_TEXT_LENGTH);
       if (!text) return;
-      addItem(text);
-      input.value = '';
+      if (await addItem(text)) input.value = '';
       input.focus();
     });
 
-    render();
+    // 실시간 동기화: 다른 창이나 다른 사람이 표를 바꾸면 이 화면에 바로 반영
+    db.channel('shop-items-changes')
+      .on('postgres_changes', { event: '*', schema: 'public', table: TABLE }, (payload) => {
+        if (payload.eventType === 'DELETE') removeLocal(payload.old && payload.old.id);
+        else upsertLocal(payload.new);
+        render();
+      })
+      .subscribe((status) => {
+        // 구독이 (다시) 연결되면 끊긴 동안의 변경을 놓치지 않도록 목록을 다시 읽음
+        if (status === 'SUBSCRIBED') loadItems();
+        else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          showStatus('실시간 연결이 끊겼습니다. 새로 고침하면 최신 목록을 볼 수 있습니다.', true);
+        }
+      });
+
+    loadItems();
   </script>
 </body>
 </html>
