@@ -1,5 +1,6 @@
 -- 쇼핑 리스트 앱의 항목 표 (8.4.3.1)
 -- 지금은 로그인 없이 누구나 쓰는 목록: RLS는 켜되 anon과 authenticated 모두 허용(8.5절에서 좁힘)
+-- 8.5.3절에서 user_id 열과 「자기 항목만」 정책으로 바꿈: migrations/20261211023237_shop_items_owner_only.sql
 
 create table public.shop_items (
   id uuid primary key default gen_random_uuid(),
