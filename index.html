@@ -57,21 +57,48 @@
     .empty { color: #999; text-align: center; padding: 16px 0; }
     .status { margin: 0 0 12px; font-size: 0.9rem; color: #666; }
     .status.error { color: #c62828; }
+    .login-btn { width: 100%; padding: 12px 16px; background: #24292f; color: #fff; font-size: 1rem; }
+    .login-btn:hover { background: #111827; }
+    .auth-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 16px;
+      font-size: 0.9rem;
+      color: #555;
+    }
+    .user-name { font-weight: 600; color: #222; word-break: break-all; }
+    .logout-btn { padding: 6px 12px; background: #e8ebef; color: #222; }
+    .logout-btn:hover { background: #d6dbe1; }
   </style>
 </head>
 <body>
   <main class="app">
     <h1>🛒 쇼핑 리스트</h1>
-
-    <form id="add-form">
-      <input id="item-input" type="text" placeholder="살 물건을 입력하세요" maxlength="200" autocomplete="off" required>
-      <button class="add-btn" type="submit">추가</button>
-    </form>
-
     <p id="status" class="status" role="status">불러오는 중…</p>
-    <ul id="item-list"></ul>
-    <p id="empty" class="empty" hidden>목록이 비어 있습니다.</p>
-    <p id="summary" class="summary"></p>
+
+    <!-- 로그인하지 않았을 때: 로그인 단추만 보임 -->
+    <section id="signed-out" hidden>
+      <button id="login-btn" class="login-btn" type="button">깃허브로 로그인</button>
+    </section>
+
+    <!-- 로그인했을 때: 깃허브 이름, 로그아웃 단추, 목록 -->
+    <section id="signed-in" hidden>
+      <div class="auth-bar">
+        <span><span id="user-name" class="user-name"></span> 님</span>
+        <button id="logout-btn" class="logout-btn" type="button">로그아웃</button>
+      </div>
+
+      <form id="add-form">
+        <input id="item-input" type="text" placeholder="살 물건을 입력하세요" maxlength="200" autocomplete="off" required>
+        <button class="add-btn" type="submit">추가</button>
+      </form>
+
+      <ul id="item-list"></ul>
+      <p id="empty" class="empty" hidden>목록이 비어 있습니다.</p>
+      <p id="summary" class="summary"></p>
+    </section>
   </main>
 
   <!-- supabase-js: Context7로 확인한 공식 README의 UMD 방식(전역 변수 supabase), 버전 고정 -->
@@ -84,9 +111,16 @@
     const TABLE = 'shop_items';
     const COLUMNS = 'id, text, done, created_at';
     const MAX_TEXT_LENGTH = 200;
+    // 깃허브 로그인 뒤 돌아올 주소(Supabase URL Configuration의 Redirect URLs에 등록한 값과 같아야 함)
+    const REDIRECT_URL = 'https://shopping-list-app-ch8-1204.vercel.app';
 
     const db = supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 
+    const signedOutView = document.getElementById('signed-out');
+    const signedInView = document.getElementById('signed-in');
+    const loginButton = document.getElementById('login-btn');
+    const logoutButton = document.getElementById('logout-btn');
+    const userName = document.getElementById('user-name');
     const form = document.getElementById('add-form');
     const input = document.getElementById('item-input');
     const addButton = form.querySelector('.add-btn');
@@ -97,6 +131,8 @@
 
     // items: { id, text, done, created_at }[] (created_at 오름차순). 화면에 보이는 목록의 사본
     let items = [];
+    let currentUserId = null; // 로그인한 사용자의 id. 로그인하지 않았으면 null
+    let channel = null;       // 실시간 구독(로그인한 동안만 엶)
 
     function showStatus(message, isError = false) {
       statusMsg.textContent = message;
@@ -158,7 +194,9 @@
 
     // 조회: 표 전체를 만든 순서대로 읽음
     async function loadItems() {
+      if (!currentUserId) return;
       const { data, error } = await db.from(TABLE).select(COLUMNS).order('created_at', { ascending: true });
+      if (!currentUserId) return; // 기다리는 사이 로그아웃함
       if (error) {
         showStatus('목록을 불러오지 못했습니다: ' + error.message, true);
         return;
@@ -218,21 +256,100 @@
     });
 
     // 실시간 동기화: 다른 창이나 다른 사람이 표를 바꾸면 이 화면에 바로 반영
-    db.channel('shop-items-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: TABLE }, (payload) => {
-        if (payload.eventType === 'DELETE') removeLocal(payload.old && payload.old.id);
-        else upsertLocal(payload.new);
-        render();
-      })
-      .subscribe((status) => {
-        // 구독이 (다시) 연결되면 끊긴 동안의 변경을 놓치지 않도록 목록을 다시 읽음
-        if (status === 'SUBSCRIBED') loadItems();
-        else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          showStatus('실시간 연결이 끊겼습니다. 새로 고침하면 최신 목록을 볼 수 있습니다.', true);
-        }
-      });
+    function startRealtime() {
+      stopRealtime();
+      channel = db.channel('shop-items-changes')
+        .on('postgres_changes', { event: '*', schema: 'public', table: TABLE }, (payload) => {
+          if (payload.eventType === 'DELETE') removeLocal(payload.old && payload.old.id);
+          else upsertLocal(payload.new);
+          render();
+        })
+        .subscribe((status) => {
+          // 구독이 (다시) 연결되면 끊긴 동안의 변경을 놓치지 않도록 목록을 다시 읽음
+          if (status === 'SUBSCRIBED') loadItems();
+          else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            showStatus('실시간 연결이 끊겼습니다. 새로 고침하면 최신 목록을 볼 수 있습니다.', true);
+          }
+        });
+    }
 
-    loadItems();
+    function stopRealtime() {
+      if (channel) db.removeChannel(channel);
+      channel = null;
+    }
+
+    // ── 깃허브 로그인 ──
+
+    // 깃허브 이름: Supabase가 깃허브에서 받아 user_metadata에 넣어 둔 값
+    function githubName(user) {
+      const meta = user.user_metadata || {};
+      return meta.user_name || meta.preferred_username || meta.full_name || meta.name || user.email || '깃허브 사용자';
+    }
+
+    // 깃허브에서 돌아올 때 주소에 붙은 오류(예: 승인 화면을 오래 두어 만료됨)를 읽고 주소를 깨끗이 함
+    function takeAuthErrorFromUrl() {
+      const params = new URLSearchParams(location.search);
+      const hash = new URLSearchParams(location.hash.slice(1));
+      const message = params.get('error_description') || hash.get('error_description') || params.get('error') || hash.get('error');
+      if (message) history.replaceState(null, '', location.pathname);
+      return message;
+    }
+    let authError = takeAuthErrorFromUrl();
+
+    function showSignedOut() {
+      currentUserId = null;
+      stopRealtime();
+      items = [];
+      render();
+      userName.textContent = '';
+      signedInView.hidden = true;
+      signedOutView.hidden = false;
+      loginButton.disabled = false;
+      if (authError) showStatus('로그인하지 못했습니다: ' + authError, true);
+      else showStatus('');
+      authError = null;
+    }
+
+    function showSignedIn(user) {
+      userName.textContent = githubName(user);
+      if (currentUserId === user.id) return; // 같은 사용자의 세션 갱신(탭 전환 등)은 화면을 다시 만들지 않음
+      currentUserId = user.id;
+      signedOutView.hidden = true;
+      signedInView.hidden = false;
+      showStatus('불러오는 중…');
+      startRealtime(); // 연결되면 SUBSCRIBED에서 목록을 다시 읽음
+      loadItems();
+    }
+
+    loginButton.addEventListener('click', async () => {
+      loginButton.disabled = true;
+      showStatus('깃허브로 이동하는 중…');
+      const { error } = await db.auth.signInWithOAuth({
+        provider: 'github',
+        options: { redirectTo: REDIRECT_URL },
+      });
+      if (error) {
+        loginButton.disabled = false;
+        showStatus('로그인을 시작하지 못했습니다: ' + error.message, true);
+      }
+    });
+
+    logoutButton.addEventListener('click', async () => {
+      logoutButton.disabled = true;
+      const { error } = await db.auth.signOut();
+      logoutButton.disabled = false;
+      if (error) showStatus('로그아웃하지 못했습니다: ' + error.message, true);
+      // 성공하면 아래 onAuthStateChange의 SIGNED_OUT이 화면을 바꿈
+    });
+
+    // 처음 열 때(INITIAL_SESSION), 로그인(SIGNED_IN), 로그아웃(SIGNED_OUT), 토큰 갱신 때마다 불림
+    db.auth.onAuthStateChange((event, session) => {
+      // 이 콜백 안에서 DB 요청을 기다리면 인증 처리가 멈출 수 있으므로 다음 차례로 미룸
+      setTimeout(() => {
+        if (session && session.user) showSignedIn(session.user);
+        else showSignedOut();
+      }, 0);
+    });
   </script>
 </body>
 </html>
